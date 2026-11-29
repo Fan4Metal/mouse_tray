@@ -22,7 +22,7 @@
   Basilisk V3 Pro, Basilisk V3 Pro 35K, Basilisk Ultimate, Cobra Pro, Naga Pro,
   Naga V2 Pro, Lancehead Wireless, Pro Click V2
 - **Lamzu:** Maya X, Inca
-- **Attack Shark:** X3
+- **Attack Shark:** X3, G3 Pro
 - **A4Tech Bloody:** SG5 Pro (донгл 8K)
 - **Logitech:** любая мышь Lightspeed/Bolt/Unifying с фичей UnifiedBattery —
   через ресивер **или при прямом подключении по USB-кабелю / Bluetooth**
