@@ -2,7 +2,8 @@
 
 Unlike every request/reply vendor in this package, these dongles *push*
 unsolicited status reports on a vendor HID collection every 2-4 seconds -- no
-command is ever sent. So this driver does not :meth:`_transact`; it opens the
+command is ever sent. So this driver subclasses :class:`~mouse_tray.drivers.driver.MouseDriver`
+directly rather than :class:`~mouse_tray.drivers.hid.HidDriver`; it opens the
 collection and waits for the next pushed input report. The reports ride the
 vendor-defined interface (interface 2), tagged with the oddly-numbered usage
 page ``0x000A``; that page is unique among the device's collections, so it pins
@@ -37,13 +38,19 @@ and real percent), X3 ``0x4D`` (wired ``0xFA61``), X11 ``0x55``, R1 ``0x10``,
 X6 ``0x85``, X11 Pro ``0xBE``, X11 SE ``0x07``. The driver uses the device id
 to resolve the model name at runtime.
 
-Level encoding:
+Level encoding
+==============
 
-* On G3 Pro (``0x0E``), X11 (``0x55``) and newer models, ``P2`` is a plain
-  ``0..100`` percent (e.g. ``0x51`` = 81%, ``0x60`` = 96%).
-* Earlier R1 / X3 units reporting device id ``0x10`` encode ``P2`` in steps of
-  ten (``0x07`` -> 70%, ``0x0a`` -> 100%) and keep ``P1 = 0x01`` while charging;
-  only ``0x10`` uses that decile scaling (strictly ``0..10``).
+* On G3 Pro (``0x0E``, verified live), X11 (``0x55``) and the published
+  protocol, ``P2`` is a plain ``0..100`` percent (e.g. ``0x51`` = 81%,
+  ``0x60`` = 96%).
+* For device id ``0x10``, decile scaling (``0..10`` -> ``0..100%``, with
+  ``P1 = 0x01`` throughout) comes from the original capture note whose capture
+  is gone and has **not been re-verified**. That note recorded ``0x10`` on an
+  X3, whereas the published table assigns ``0x10`` to the R1; ``0x10`` is kept
+  mapped to ``"Attack Shark X3"`` and scaled ``* 10`` conservatively for
+  backwards compatibility. If a ``0x10`` unit sends plain percents above 10,
+  the ``0..10`` check drops those reports until a debug log settles it.
 
 Note also that opcode ``0x03`` is shared by *every* asynchronous event the
 dongle sends (DPI changes ``0x10``, profile switches ``0x80``, command ACKs
@@ -61,9 +68,9 @@ Wired mode
 On the cable the mouse enumerates under its own wired PID (e.g. ``0xFA61`` for
 X3, ``0x212C`` for G3 Pro). Models like the G3 Pro (``0x212C``) expose the
 same ``0x000A`` collection and push live ``0x03`` battery reports every ~2 s,
-so wired mode tries reading the battery collection first. If an older wired
-model stays silent on ``0x000A``, the driver caches that PID as silent and
-falls back to reporting charging without a level.
+so wired mode reads that collection unless the wired PID is listed in
+``_SILENT_WIRED_PIDS`` (``0xFA61`` for the X3, which does not push over USB
+and reports charging without a level).
 
 Originally reverse-engineered from a USB capture of the Attack Shark X3 and
 verified live against an Attack Shark G3 Pro (2.4G discharging, 2.4G charging,
@@ -84,13 +91,14 @@ import hid  # hidapi -- the single core transport dependency
 
 from ...battery import BatteryStatus
 from ..bus import matching
-from ..driver import MouseModel, register
-from ..hid import HidDriver
+from ..driver import MouseDriver, MouseModel, register
 
 log = logging.getLogger(__name__)
 
 _VID = 0x1D57
 _PID_WIRELESS = 0xFA60
+# Wired PIDs known not to push 0x03 reports over USB (report charging only).
+_SILENT_WIRED_PIDS = frozenset({0xFA61})
 
 _BATTERY_REPORT_ID = 0x03  # event opcode, shared by every pushed event
 _BATTERY_EVENTS = frozenset({0x40, 0x41})
@@ -104,8 +112,7 @@ _STATE_FULL = 0x02
 _STATE_CHARGING = 0x03
 _VALID_STATES = frozenset({_STATE_NORMAL, _STATE_FULL, _STATE_CHARGING})
 
-# Legacy 0x10 firmware (R1 / early X3 captures) reports 0..10 deciles and
-# keeps P1=0x01 while charging.
+# Unverified legacy 0x10 decile scaling (0..10 -> 0..100%, P1=0x01); see docstring.
 _DECILE_DEVICE_IDS = frozenset({0x10})
 _DEVICE_NAMES: dict[int, str] = {
     0x0E: "Attack Shark G3 Pro",
@@ -150,7 +157,7 @@ def _parse_battery(report: list[int]) -> tuple[int, BatteryStatus] | None:
 
     if state not in _VALID_STATES:
         log.warning("Attack Shark unexpected state 0x%02X (id=0x%02X, raw=%s)", state, device_id, raw)
-        return None
+        state = _STATE_NORMAL
 
     decile = device_id in _DECILE_DEVICE_IDS
     max_raw = 10 if decile else 100
@@ -175,7 +182,7 @@ def _parse_battery(report: list[int]) -> tuple[int, BatteryStatus] | None:
 
 
 @register
-class AttackSharkDriver(HidDriver):
+class AttackSharkDriver(MouseDriver):
     vendor = "Attack Shark"
     note = (
         "Attack Shark models share the 1D57:FA60 receiver; "
@@ -189,7 +196,6 @@ class AttackSharkDriver(HidDriver):
     def __init__(self, model: MouseModel):
         super().__init__(model)
         self._name: str | None = None
-        self._silent_wired_pid: int | None = None
 
     @property
     def name(self) -> str:
@@ -222,15 +228,14 @@ class AttackSharkDriver(HidDriver):
         wired = self._wired_model()
         if wired is not None:
             return self._read_wired(wired)
-        self._silent_wired_pid = None
         return self._read_wireless()
 
     def _read_wired(self, wired: MouseModel) -> BatteryStatus:
         self._name = wired.name
-        if wired.pid_wired is not None and wired.pid_wired != self._silent_wired_pid:
+        if wired.pid_wired is not None and wired.pid_wired not in _SILENT_WIRED_PIDS:
             path = self._path_for(wired.pid_wired)
             if path is not None:
-                parsed, timed_out = self._read_battery(path, _WIRED_TIMEOUT_MS)
+                parsed = self._read_battery(path, _WIRED_TIMEOUT_MS)
                 if parsed is not None:
                     device_id, status = parsed
                     self._name = _DEVICE_NAMES.get(device_id, wired.name)
@@ -242,10 +247,8 @@ class AttackSharkDriver(HidDriver):
                         status.full,
                     )
                     return status
-                if timed_out:
-                    self._silent_wired_pid = wired.pid_wired
 
-        # Fallback for wired units that stay silent on 0x000A: report charging only.
+        # Fallback for silent wired models or a single missed push: report charging only.
         log.info("%s wired: charging, level not reported", self.name)
         return BatteryStatus(present=True, percent=None, charging=True)
 
@@ -254,7 +257,7 @@ class AttackSharkDriver(HidDriver):
         if path is None:
             return BatteryStatus.absent()
 
-        parsed, _ = self._read_battery(path, _WIRELESS_TIMEOUT_MS)
+        parsed = self._read_battery(path, _WIRELESS_TIMEOUT_MS)
         if parsed is None:
             return BatteryStatus.absent()
 
@@ -269,36 +272,31 @@ class AttackSharkDriver(HidDriver):
         )
         return status
 
-    def _read_battery(self, path: bytes, timeout_ms: int) -> tuple[tuple[int, BatteryStatus] | None, bool]:
-        """Wait for the next pushed battery report on ``path``.
-
-        Returns ``(parsed, timed_out)``. ``parsed`` is ``None`` on open/read
-        failure or timeout; ``timed_out`` is ``True`` only when the timeout
-        elapsed without a valid battery report.
-        """
+    def _read_battery(self, path: bytes, timeout_ms: int) -> tuple[int, BatteryStatus] | None:
+        """Wait for the next pushed battery report on ``path``, or ``None`` on error/timeout."""
         device = hid.device()
         try:
             device.open_path(path)
         except OSError as exc:
             log.warning("%s could not open battery collection: %s", self.name, exc)
-            return None, False
+            return None
         try:
             deadline = time.monotonic() + timeout_ms / 1000
             while True:
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
                 if remaining_ms <= 0:
-                    log.info("%s no battery push within %.1fs", self.name, timeout_ms / 1000)
-                    return None, True
+                    log.debug("%s no battery push within %.1fs", self.name, timeout_ms / 1000)
+                    return None
                 data = device.read(_REPORT_LEN, timeout_ms=remaining_ms)
                 if not data:
                     continue
                 log.debug("%s event report: %s", self.name, data)
                 if parsed := _parse_battery(data):
-                    return parsed, False
+                    return parsed
                 # Non-battery 0x03 event or invalid payload -> keep waiting until deadline.
         except OSError as exc:
             log.warning("%s HID read failed: %s", self.name, exc)
-            return None, False
+            return None
         finally:
             with suppress(Exception):
                 device.close()
